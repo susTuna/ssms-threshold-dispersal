@@ -1,4 +1,4 @@
-"""Generate IEEE-ready, colorblind-safe figures from benchmark CSV results."""
+"""Generate IEEE-ready, colorblind-safe figures from 30-trial benchmark CSV results."""
 
 import csv
 from pathlib import Path
@@ -10,7 +10,7 @@ FIG_DIR = Path(__file__).resolve().parent.parent / "paper" / "figures"
 
 # Okabe-Ito colorblind-safe palette
 STYLE = {
-    "SSMS (Proposed)": {"color": "#0072B2", "marker": "o", "ls": "-"},
+    "SSMS (This work)": {"color": "#0072B2", "marker": "o", "ls": "-"},
     "AONT-RS": {"color": "#009E73", "marker": "s", "ls": "--"},
     "AES-Repl": {"color": "#E69F00", "marker": "^", "ls": "-."},
     "SSS-Only": {"color": "#D55E00", "marker": "D", "ls": ":"},
@@ -37,7 +37,7 @@ def _read_csv(path: Path) -> list[dict]:
 def plot_storage_amplification() -> None:
     rows = _read_csv(RESULTS_DIR / "threshold_scaling.csv")
     configs = ["(2,3)", "(3,5)", "(4,7)", "(6,10)"]
-    schemes = ["SSMS (Proposed)", "AONT-RS", "AES-Repl", "SSS-Only"]
+    schemes = ["SSMS (This work)", "AONT-RS", "AES-Repl", "SSS-Only"]
 
     x = np.arange(len(configs))
     width = 0.19
@@ -89,42 +89,47 @@ def plot_storage_amplification() -> None:
 def plot_throughput_scaling() -> None:
     rows = _read_csv(RESULTS_DIR / "size_scaling.csv")
     sizes = [1, 5, 10, 25]
-    schemes = ["SSMS (Proposed)", "AONT-RS", "AES-Repl", "SSS-Only"]
+    schemes = ["SSMS (This work)", "AONT-RS", "AES-Repl", "SSS-Only"]
 
-    fig, axes = plt.subplots(1, 2, figsize=(7.1, 2.45), sharey=True, constrained_layout=True)
-    for ax, metric, title in [
-        (axes[0], "split_mbps", "(a) Split / Encrypt Throughput"),
-        (axes[1], "rec_mbps", "(b) Worst-Case Recovery Throughput"),
+    fig, axes = plt.subplots(1, 2, figsize=(7.1, 2.45), sharey=False, constrained_layout=True)
+    for ax, mean_k, std_k, title in [
+        (axes[0], "split_ms_mean", "split_ms_std", "(a) Split / Encrypt Throughput"),
+        (axes[1], "rec_ms_mean", "rec_ms_std", "(b) Worst-Case Recovery Throughput"),
     ]:
         for name in schemes:
-            vals = [
-                float(
-                    next(
-                        r[metric]
-                        for r in rows
-                        if r["scheme"] == name and int(r["size_mb"]) == sz
-                    )
+            vals, errs = [], []
+            for sz in sizes:
+                r = next(
+                    r for r in rows if r["scheme"] == name and int(r["size_mib"]) == sz
                 )
-                for sz in sizes
-            ]
+                mean_ms = float(r[mean_k])
+                std_ms = float(r[std_k])
+                mbps = sz / (mean_ms / 1000.0)
+                # First-order error propagation for throughput SD
+                mbps_sd = mbps * (std_ms / mean_ms)
+                vals.append(mbps)
+                errs.append(mbps_sd)
             st = STYLE[name]
-            ax.plot(
+            ax.errorbar(
                 sizes,
                 vals,
+                yerr=errs,
                 label=name,
                 color=st["color"],
                 marker=st["marker"],
                 linestyle=st["ls"],
                 linewidth=1.4,
                 markersize=4.5,
+                capsize=2.2,
             )
         ax.set_title(title)
-        ax.set_xlabel("Input File Size (MB)")
+        ax.set_xlabel("Input File Size (MiB)")
         ax.set_xticks(sizes)
         ax.grid(True, linestyle=":", alpha=0.5)
 
-    axes[0].set_ylabel("Throughput (MB/s)")
-    axes[1].legend(frameon=True, loc="best")
+    axes[0].set_ylabel("Throughput (MiB/s)")
+    axes[1].set_ylabel("Throughput (MiB/s)")
+    axes[1].legend(frameon=True, loc="center right")
     fig.savefig(FIG_DIR / "fig_throughput.pdf", dpi=300)
     fig.savefig(FIG_DIR / "fig_throughput.png", dpi=300)
     plt.close(fig)
@@ -133,13 +138,14 @@ def plot_throughput_scaling() -> None:
 def plot_threshold_latency() -> None:
     rows = _read_csv(RESULTS_DIR / "threshold_scaling.csv")
     configs = ["(2,3)", "(3,5)", "(4,7)", "(6,10)"]
-    schemes = ["SSMS (Proposed)", "AONT-RS", "AES-Repl", "SSS-Only"]
+    schemes = ["SSMS (This work)", "AONT-RS", "AES-Repl", "SSS-Only"]
     x = np.arange(len(configs))
 
-    fig, axes = plt.subplots(1, 2, figsize=(7.1, 2.45), sharey=True, constrained_layout=True)
+    # Independent y-axes so panel (b) recovery curves are clearly separated
+    fig, axes = plt.subplots(1, 2, figsize=(7.1, 2.45), sharey=False, constrained_layout=True)
     for ax, mean_k, std_k, title in [
-        (axes[0], "split_ms_mean", "split_ms_std", "(a) Split Time (10 MB File)"),
-        (axes[1], "rec_ms_mean", "rec_ms_std", "(b) Worst-Case Recovery Time (10 MB File)"),
+        (axes[0], "split_ms_mean", "split_ms_std", "(a) Split Time (10 MiB File)"),
+        (axes[1], "rec_ms_mean", "rec_ms_std", "(b) Worst-Case Recovery Time (10 MiB File)"),
     ]:
         for name in schemes:
             means = [
@@ -179,9 +185,9 @@ def plot_threshold_latency() -> None:
         ax.set_xticks(x)
         ax.set_xticklabels(configs)
         ax.set_xlabel("Threshold Configuration (k, n)")
+        ax.set_ylabel("Latency (ms)")
         ax.grid(True, linestyle=":", alpha=0.5)
 
-    axes[0].set_ylabel("Latency (ms)")
     axes[0].legend(frameon=True, loc="upper left")
     fig.savefig(FIG_DIR / "fig_threshold_latency.pdf", dpi=300)
     fig.savefig(FIG_DIR / "fig_threshold_latency.png", dpi=300)
@@ -193,4 +199,4 @@ if __name__ == "__main__":
     plot_storage_amplification()
     plot_throughput_scaling()
     plot_threshold_latency()
-    print("Generated figures in", FIG_DIR)
+    print("Generated updated Paper 1 figures in", FIG_DIR)

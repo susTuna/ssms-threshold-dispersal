@@ -1,13 +1,15 @@
 """Experimental baselines for comparative evaluation against SSMS:
 1. Pure byte-wise Shamir (k, n) Secret Sharing (SSS-Only)
 2. AES-256-GCM + Shamir DEK + Full n-times Ciphertext Replication (AES-Repl)
-3. Resch & Plank (2011) All-or-Nothing Transform + Reed-Solomon (AONT-RS)
+3. Resch & Plank (2011) All-or-Nothing Transform + Reed-Solomon (AONT-RS, single-pass AONT hash)
 """
 
-from collections import Counter
+from collections import defaultdict
 import hashlib
+import itertools
 import secrets
 import struct
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .gf256 import rs_decode, rs_encode, shamir_recover, shamir_split
@@ -28,27 +30,20 @@ def sss_only_split(data: bytes, k: int, n: int) -> list[bytes]:
 
 
 def sss_only_recover(shards: list[bytes]) -> bytes:
-    parsed = []
+    groups: dict[tuple[int, int, int], dict[int, bytes]] = defaultdict(dict)
     for raw in shards:
         if len(raw) <= _SSS_HDR:
             continue
         magic, k, n, idx_1, orig_len = struct.unpack(_SSS_FMT, raw[:_SSS_HDR])
-        if magic == b"SSS1" and 1 <= k <= n <= 255 and 1 <= idx_1 <= n:
-            parsed.append(((k, n, orig_len), idx_1, raw[_SSS_HDR:]))
-    if not parsed:
+        share = raw[_SSS_HDR:]
+        if magic == b"SSS1" and 1 <= k <= n <= 255 and 1 <= idx_1 <= n and len(share) == orig_len:
+            groups[(k, n, orig_len)].setdefault(idx_1, share)
+    if not groups:
         raise ValueError("No valid SSS-only shards found")
-    meta, _ = Counter(p[0] for p in parsed).most_common(1)[0]
-    k, _, _ = meta
-    seen: set[int] = set()
-    selected: list[tuple[int, bytes]] = []
-    for mk, idx_1, sb in parsed:
-        if mk == meta and idx_1 not in seen:
-            seen.add(idx_1)
-            selected.append((idx_1, sb))
-            if len(selected) == k:
-                break
-    if len(selected) < k:
-        raise ValueError(f"Need {k} SSS-only shards, got {len(selected)}")
+    (k, _, _), idx_map = max(groups.items(), key=lambda kv: len(kv[1]))
+    if len(idx_map) < k:
+        raise ValueError(f"Need {k} SSS-only shards, got {len(idx_map)}")
+    selected = sorted(idx_map.items())[:k]
     return shamir_recover(selected, k)
 
 
@@ -83,7 +78,8 @@ def aes_repl_split(data: bytes, k: int, n: int) -> list[bytes]:
 
 
 def aes_repl_recover(shards: list[bytes]) -> bytes:
-    parsed = []
+    """Recover using one integrity-verified ciphertext replica plus k distinct key shares."""
+    groups: dict[tuple, dict[int, tuple[bytes, bytes]]] = defaultdict(dict)
     for raw in shards:
         if len(raw) <= _REPL_HDR:
             continue
@@ -91,34 +87,36 @@ def aes_repl_recover(shards: list[bytes]) -> bytes:
             _REPL_FMT, raw[:_REPL_HDR]
         )
         ct = raw[_REPL_HDR:]
-        if (
-            magic == b"REPL"
-            and 1 <= k <= n <= 255
-            and 1 <= idx_1 <= n
-            and len(ct) == ct_len
-            and hashlib.sha256(ct).digest() == ct_hash
-        ):
-            parsed.append(((k, n, orig_len, ct_len, nonce, ct_hash), idx_1, ks, ct))
-    if not parsed:
+        if magic == b"REPL" and 1 <= k <= n <= 255 and 1 <= idx_1 <= n and len(ct) == ct_len:
+            groups[(k, n, orig_len, ct_len, nonce, ct_hash)].setdefault(idx_1, (ks, ct))
+    if not groups:
         raise ValueError("No valid AES-Repl shards found")
-    meta, _ = Counter(p[0] for p in parsed).most_common(1)[0]
-    k, n, orig_len, _, nonce, _ = meta
-    seen: set[int] = set()
-    selected: list[tuple[int, bytes, bytes]] = []
-    for mk, idx_1, ks, ct in parsed:
-        if mk == meta and idx_1 not in seen:
-            seen.add(idx_1)
-            selected.append((idx_1, ks, ct))
-            if len(selected) == k:
-                break
-    if len(selected) < k:
-        raise ValueError(f"Need {k} AES-Repl shards, got {len(selected)}")
-    dek = shamir_recover([(idx_1, ks) for idx_1, ks, _ in selected], k)
-    aad = struct.pack(">BBBQ", 2, k, n, orig_len)
-    return AESGCM(dek).decrypt(nonce, selected[0][2], aad)
+
+    for (k, n, orig_len, _, nonce, ct_hash), idx_map in sorted(
+        groups.items(), key=lambda kv: len(kv[1]), reverse=True
+    ):
+        if len(idx_map) < k:
+            continue
+        # Verify ciphertext hash only once on an intact replica (not k redundant times)
+        intact_ct = next(
+            (ct for _, ct in idx_map.values() if hashlib.sha256(ct).digest() == ct_hash),
+            None,
+        )
+        if intact_ct is None:
+            continue
+        aad = struct.pack(">BBBQ", 2, k, n, orig_len)
+        items = sorted(idx_map.items())
+        for subset in itertools.islice(itertools.combinations(items, k), 64):
+            try:
+                dek = shamir_recover([(idx_1, ks) for idx_1, (ks, _) in subset], k)
+                return AESGCM(dek).decrypt(nonce, intact_ct, aad)
+            except InvalidTag:
+                continue
+
+    raise ValueError("No valid AES-Repl recovery set found")
 
 
-# --- Baseline 3: AONT-RS (Resch & Plank, FAST 2011) ---
+# --- Baseline 3: AONT-RS (Resch & Plank, FAST 2011; single-pass AONT hash) ---
 _AONT_FMT = ">4sBBBQQ"
 _AONT_HDR = struct.calcsize(_AONT_FMT)
 _AONT_NONCE = b"\x00" * 12  # Safe: fresh random 256-bit key per package
@@ -136,53 +134,47 @@ def aont_rs_split(data: bytes, k: int, n: int) -> list[bytes]:
     package = ct_with_tag + key_masked
 
     frags = rs_encode(package, k, n)
-    frag_hashes = b"".join(hashlib.sha256(f).digest() for f in frags)
     return [
-        struct.pack(_AONT_FMT, b"AONT", k, n, idx_1, len(data), len(package))
-        + frag_hashes
-        + frag
+        struct.pack(_AONT_FMT, b"AONT", k, n, idx_1, len(data), len(package)) + frag
         for idx_1, frag in enumerate(frags, start=1)
     ]
 
 
 def aont_rs_recover(shards: list[bytes]) -> bytes:
-    parsed = []
+    groups: dict[tuple[int, int, int, int], dict[int, bytes]] = defaultdict(dict)
     for raw in shards:
-        if len(raw) < _AONT_HDR:
+        if len(raw) <= _AONT_HDR:
             continue
         magic, k, n, idx_1, orig_len, pkg_len = struct.unpack(
             _AONT_FMT, raw[:_AONT_HDR]
         )
-        if magic != b"AONT" or not (1 <= k <= n <= 255) or not (1 <= idx_1 <= n):
+        if not (magic == b"AONT" and 1 <= k <= n <= 255 and 1 <= idx_1 <= n):
             continue
-        hashes_end = _AONT_HDR + n * 32
-        if len(raw) <= hashes_end:
-            continue
-        frag_hashes = raw[_AONT_HDR:hashes_end]
-        frag = raw[hashes_end:]
-        if hashlib.sha256(frag).digest() != frag_hashes[(idx_1 - 1) * 32 : idx_1 * 32]:
-            continue
-        parsed.append(((k, n, orig_len, pkg_len, frag_hashes), idx_1, frag))
-    if not parsed:
+        frag = raw[_AONT_HDR:]
+        expected_frag_len = ((pkg_len + k - 1) // k) if pkg_len > 0 else 1
+        if len(frag) == expected_frag_len:
+            groups[(k, n, orig_len, pkg_len)].setdefault(idx_1, frag)
+    if not groups:
         raise ValueError("No valid AONT-RS shards found")
-    meta, _ = Counter(p[0] for p in parsed).most_common(1)[0]
-    k, n, orig_len, pkg_len, _ = meta
-    seen: set[int] = set()
-    selected: list[tuple[int, bytes]] = []
-    for mk, idx_1, frag in parsed:
-        if mk == meta and idx_1 not in seen:
-            seen.add(idx_1)
-            selected.append((idx_1, frag))
-            if len(selected) == k:
-                break
-    if len(selected) < k:
-        raise ValueError(f"Need {k} AONT-RS shards, got {len(selected)}")
-    package = rs_decode(
-        [f for _, f in selected], [idx - 1 for idx, _ in selected], k, n, pkg_len
-    )
-    if len(package) <= 32:
-        raise ValueError("Corrupted AONT-RS package length")
-    ct_with_tag, key_masked = package[:-32], package[-32:]
-    key = _xor_bytes(key_masked, hashlib.sha256(ct_with_tag).digest())
-    aad = struct.pack(">BBBQ", 3, k, n, orig_len)
-    return AESGCM(key).decrypt(_AONT_NONCE, ct_with_tag, aad)
+
+    for (k, n, orig_len, pkg_len), idx_map in sorted(
+        groups.items(), key=lambda kv: len(kv[1]), reverse=True
+    ):
+        if len(idx_map) < k:
+            continue
+        aad = struct.pack(">BBBQ", 3, k, n, orig_len)
+        items = sorted(idx_map.items())
+        for subset in itertools.islice(itertools.combinations(items, k), 64):
+            try:
+                package = rs_decode(
+                    [frag for _, frag in subset], [idx - 1 for idx, _ in subset], k, n, pkg_len
+                )
+                if len(package) <= 32:
+                    continue
+                ct_with_tag, key_masked = package[:-32], package[-32:]
+                key = _xor_bytes(key_masked, hashlib.sha256(ct_with_tag).digest())
+                return AESGCM(key).decrypt(_AONT_NONCE, ct_with_tag, aad)
+            except InvalidTag:
+                continue
+
+    raise ValueError("No valid AONT-RS recovery set found")

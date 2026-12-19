@@ -15,6 +15,7 @@ __pycache__/
 *.synctex.gz
 *.toc
 *.pdf
+!paper/figures/*.pdf
 
 # Temporary experiment data
 experiments/tmp/

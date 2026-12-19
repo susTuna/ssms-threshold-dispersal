@@ -1,0 +1,9 @@
+scenario,available_shards,corrupted_shards,recovered,latency_ms,error
+erasure_drop_0,5,0,True,6.769491010345519,
+erasure_drop_1,4,0,True,7.573519018478692,
+erasure_drop_2,3,0,True,8.223423967137933,
+erasure_drop_3,2,0,False,1.5597420278936625,ValueError
+erasure_drop_4,1,0,False,0.749375089071691,ValueError
+erasure_drop_5,0,0,False,0.0013289973139762878,ValueError
+tamper_1_of_4_available,4,1,True,7.594825001433492,
+tamper_1_of_3_available,3,1,False,2.2941490169614553,ValueError

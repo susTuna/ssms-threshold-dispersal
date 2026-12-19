@@ -15,8 +15,8 @@
 \title{Empirical Evaluation of Storage-Efficient Threshold File Dispersal Using AES-GCM, Cauchy Reed-Solomon, and Shamir's Secret Sharing}
 
 \author{\IEEEauthorblockN{Frederiko Eldad Mugiyono}
-\IEEEauthorblockA{\textit{Program Studi Teknik Informatika} \\
-\textit{Sekolah Teknik Elektro dan Informatika} \\
+\IEEEauthorblockA{\textit{Department of Informatics} \\
+\textit{School of Electrical Engineering and Informatics} \\
 \textit{Institut Teknologi Bandung} \\
 Jl. Ganesha 10, Bandung 40132, Indonesia \\
 frederiko100405@gmail.com}
@@ -51,7 +51,7 @@ Rather than claiming a new cryptographic primitive or a full networked cloud cli
 \subsection{Related Work and Architectural Delta}
 Rabin's Information Dispersal Algorithm (IDA)~\cite{rabin1989efficient} splits a file of size $L$ into $n$ fragments of size $L/k$ so any $k$ suffice for reconstruction, without protecting confidentiality below $k$ fragments. Krawczyk~\cite{krawczyk1993secret} introduced SSMS by combining symmetric encryption, IDA dispersal, Shamir sharing of the short encryption key, and cryptographic hash fingerprints for computational secret sharing. Cachin and Tessaro~\cite{cachin2005avid} formalized asynchronous verifiable information dispersal to tolerate Byzantine nodes without trusting replicated metadata.
 
-Resch and Plank~\cite{resch2011aont} proposed AONT-RS, applying Rivest's All-or-Nothing Transform (AONT)~\cite{rivest1997all}—masking a random encryption key with a hash of the ciphertext—prior to RS dispersal. Karame et al.~\cite{karame2019securing} later introduced Bastion to protect dispersed cloud data even under key exposure. In multi-cloud systems, Bessani et al.~\cite{bessani2013depsky} adapted Krawczyk's SSMS pattern in DepSky-CA over cloud object APIs, while Li et al.~\cite{li2015cdstore} combined convergent dispersal with two-stage deduplication in CDStore.
+Resch and Plank~\cite{resch2011aont} proposed AONT-RS, applying Rivest's All-or-Nothing Transform (AONT)~\cite{rivest1997all}, which masks a random encryption key with a hash of the ciphertext, prior to RS dispersal. Karame et al.~\cite{karame2019securing} later introduced Bastion to protect dispersed cloud data even under key exposure. In multi-cloud systems, Bessani et al.~\cite{bessani2013depsky} adapted Krawczyk's SSMS pattern in DepSky-CA over cloud object APIs, while Li et al.~\cite{li2015cdstore} combined convergent dispersal with two-stage deduplication in CDStore.
 
 Relative to Krawczyk's abstract SSMS~\cite{krawczyk1993secret} and DepSky-CA~\cite{bessani2013depsky}, this work isolates a local cryptographic dispersal kernel with three concrete design choices: (i) explicit AES-256-GCM AAD binding of $(k, n, |M|)$, (ii) disjoint Cauchy $\text{GF}(2^8)$ systematic matrices rather than Vandermonde coding, and (iii) per-shard SHA-256 authentication covering header fields alongside bounded $k$-subset AEAD fallback when $n - k \ge k$ malicious shards forge consistent metadata.
 
@@ -165,7 +165,7 @@ SHA-256 Full Buffer ($10\text{ MiB}$)         & $21.85 \pm 0.28$ & 457.6  \\
 SHA-256 5 Fragments ($16.7\text{ MiB}$ total) & $36.31 \pm 0.25$ & 275.4  \\
 Cauchy RS(5,3) Encode ($10\text{ MiB}$)       & $46.15 \pm 0.52$ & 216.7  \\
 Cauchy RS(5,3) Worst Decode ($10\text{ MiB}$) & $56.45 \pm 0.49$ & 177.1  \\
-Shamir(3,5) Split / Recover ($32\text{ B}$ DEK)& $0.064 / 0.029$  & ---    \\
+Shamir(3,5) Split / Recover ($32\text{ B}$ DEK)& $0.064 / 0.029$  & N/A    \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -268,7 +268,7 @@ Four practical boundaries scope this evaluation:
 We implemented and profiled a local SSMS cryptographic dispersal kernel combining AES-256-GCM, systematic Cauchy Reed-Solomon coding over $\text{GF}(2^8)$, Shamir $(k, n)$ sharing over a 256-bit DEK, and header-authenticated SHA-256 commitments with $k$-subset AEAD fallback. Across 30-trial benchmarks, SSMS achieves $n/k$ storage scaling on multi-megabyte files (up to $83.3\%$ savings at $(6,10)$), splits $3.09\text{--}9.93\times$ faster than pure Shamir sharing, matches single-pass AONT-RS recovery latency, and rejects header tampering, truncation, and forged-majority corruptions.
 
 \section*{Statements and Declarations}
-\textbf{Data and Code Availability:} Source code, 12 unit tests, 30-trial benchmark scripts, raw CSV logs, and plotting scripts are publicly available at \url{https://github.com/susTuna/ssms-threshold-dispersal}. \textbf{Author Contributions:} F. E. Mugiyono conceived the study, implemented the dispersal kernel and benchmarks, analyzed the data, and wrote the manuscript. \textbf{Funding and Conflicts of Interest:} None declared. \textbf{AI Tool Disclosure:} An AI assistant aided implementation, plotting, and LaTeX revision under author verification; all metrics and citations were independently verified.
+\emph{Data and Code Availability:} Source code, 12 unit tests, 30-trial benchmark scripts, raw CSV logs, and plotting scripts are publicly available at \url{https://github.com/susTuna/ssms-threshold-dispersal}. \emph{Author Contributions:} F. E. Mugiyono conceived the study, implemented the dispersal kernel and benchmarks, analyzed the data, and wrote the manuscript. \emph{Funding and Conflicts of Interest:} None declared. \emph{AI Tool Disclosure:} An AI assistant aided implementation, plotting, and LaTeX revision under author verification; all metrics and citations were independently verified.
 
 \bibliographystyle{IEEEtran}
 \bibliography{IEEEabrv,references}

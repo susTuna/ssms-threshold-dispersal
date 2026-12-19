@@ -67,7 +67,7 @@ We model $n$ external storage locations with threshold $1 \le k \le n \le 255$. 
 \section{System Design}
 
 \subsection{Finite Field and Systematic Cauchy Reed-Solomon}
-Both erasure coding and secret sharing operate over $\text{GF}(2^8)$ with primitive polynomial $p(x) = x^8 + x^4 + x^3 + x^2 + 1$ ($\texttt{0x11D}$) and precomputed logarithm, anti-logarithm, and $256 \times 256$ multiplication lookup tables (`64 KiB`). Following Bl\"omer et al.~\cite{blomer1995xor} and Plank and Xu~\cite{plank2006optimizing} (and using byte-wise table lookups rather than [6]'s XOR-bitmatrix schedule or Plank's Vandermonde formulation~\cite{plank1997tutorial}), we construct an $n \times k$ systematic generator matrix:
+Both erasure coding and secret sharing operate over $\text{GF}(2^8)$ with primitive polynomial $p(x) = x^8 + x^4 + x^3 + x^2 + 1$ ($\texttt{0x11D}$) and precomputed logarithm, anti-logarithm, and $256 \times 256$ multiplication lookup tables (64~KiB). Following Bl\"omer et al.~\cite{blomer1995xor} and Plank and Xu~\cite{plank2006optimizing} (and using byte-wise table lookups rather than [6]'s XOR-bitmatrix schedule or Plank's Vandermonde formulation~\cite{plank1997tutorial}), we construct an $n \times k$ systematic generator matrix:
 \begin{equation}
 G = \begin{bmatrix} I_k \\ C \end{bmatrix}, \quad C_{i,j} = \frac{1}{X_i \oplus Y_j},
 \end{equation}
@@ -171,7 +171,7 @@ Shamir(3,5) Split / Recover ($32\text{ B}$ DEK)& $0.064 / 0.029$  & ---    \\
 \end{table}
 
 \begin{figure*}[t]
-\centerline{\includegraphics[width=0.90\textwidth]{figures/fig_throughput.pdf}}
+\centerline{\includegraphics[width=0.84\textwidth]{figures/fig_throughput.pdf}}
 \caption{Split and worst-case recovery throughput across $1\text{--}25\text{ MiB}$ at $(3, 5)$ (mean $\pm 1$ SD, 30 trials). SSMS achieves $3.09\times$ higher split throughput than SSS-Only while trailing single-pass AONT-RS slightly due to per-shard SHA-256 tamper commitments.}
 \label{fig:throughput}
 \end{figure*}
@@ -213,7 +213,7 @@ $(6, 10)$ & SSMS (This work) & 1.667 & $132.41 \pm 0.75$  & $125.52 \pm 0.92$ \\
 \end{table}
 
 \begin{figure*}[t]
-\centerline{\includegraphics[width=0.90\textwidth]{figures/fig_threshold_latency.pdf}}
+\centerline{\includegraphics[width=0.84\textwidth]{figures/fig_threshold_latency.pdf}}
 \caption{Split and worst-case recovery latency on a $10\text{ MiB}$ file across $(k, n)$ parameters (mean $\pm 1$ SD, 30 trials). Panel (b) uses an independent y-axis to show recovery separation.}
 \label{fig:threshold}
 \end{figure*}
@@ -268,7 +268,7 @@ Four practical boundaries scope this evaluation:
 We implemented and profiled a local SSMS cryptographic dispersal kernel combining AES-256-GCM, systematic Cauchy Reed-Solomon coding over $\text{GF}(2^8)$, Shamir $(k, n)$ sharing over a 256-bit DEK, and header-authenticated SHA-256 commitments with $k$-subset AEAD fallback. Across 30-trial benchmarks, SSMS achieves $n/k$ storage scaling on multi-megabyte files (up to $83.3\%$ savings at $(6,10)$), splits $3.09\text{--}9.93\times$ faster than pure Shamir sharing, matches single-pass AONT-RS recovery latency, and rejects header tampering, truncation, and forged-majority corruptions.
 
 \section*{Statements and Declarations}
-\textbf{Data and Code Availability:} Source code, 12 unit tests, 30-trial benchmark scripts, raw CSV logs, and plotting scripts are included in the project repository on branch \texttt{main} (submission archive; public archival link to be added upon publication). \textbf{Author Contributions:} F. E. Mugiyono conceived the study, implemented the dispersal kernel and benchmarks, analyzed the data, and wrote the manuscript. \textbf{Funding and Conflicts of Interest:} None declared. \textbf{AI Tool Disclosure:} An AI assistant aided implementation, plotting, and LaTeX revision under author verification; all metrics and citations were independently verified.
+\textbf{Data and Code Availability:} Source code, 12 unit tests, 30-trial benchmark scripts, raw CSV logs, and plotting scripts are publicly available at \url{https://github.com/susTuna/ssms-threshold-dispersal}. \textbf{Author Contributions:} F. E. Mugiyono conceived the study, implemented the dispersal kernel and benchmarks, analyzed the data, and wrote the manuscript. \textbf{Funding and Conflicts of Interest:} None declared. \textbf{AI Tool Disclosure:} An AI assistant aided implementation, plotting, and LaTeX revision under author verification; all metrics and citations were independently verified.
 
 \bibliographystyle{IEEEtran}
 \bibliography{IEEEabrv,references}

@@ -12,235 +12,263 @@
 
 \begin{document}
 
-\title{Storage-Efficient Fault-Tolerant File Backup Using AES-GCM, Reed-Solomon Erasure Coding, and Shamir's Secret Sharing}
+\title{Empirical Evaluation of Storage-Efficient Threshold File Dispersal Using AES-GCM, Cauchy Reed-Solomon, and Shamir's Secret Sharing}
 
 \author{\IEEEauthorblockN{Frederiko Eldad Mugiyono}
 \IEEEauthorblockA{\textit{Program Studi Teknik Informatika} \\
 \textit{Sekolah Teknik Elektro dan Informatika} \\
 \textit{Institut Teknologi Bandung} \\
 Jl. Ganesha 10, Bandung 40132, Indonesia \\
-13523147 / frederiko100405@gmail.com}
+frederiko100405@gmail.com}
 }
 
 \maketitle
 
 \begin{abstract}
-Distributed file backups stored across multiple cloud providers or offline media require confidentiality against single-provider compromise and availability under storage failures. Applying Shamir's threshold secret sharing directly to entire files achieves both properties, yet incurs an n-fold storage blowup and heavy finite-field arithmetic overhead. Replicating an encrypted file across n nodes preserves throughput while still wasting n-fold storage capacity. This paper presents and evaluates a Secret Sharing Made Short (SSMS) backup system that combines AES-256-GCM authenticated encryption, systematic Cauchy Reed-Solomon erasure coding over GF(2\textsuperscript{8}), Shamir's (k, n) secret sharing over only the 256-bit data encryption key, and per-shard SHA-256 integrity digests. Experimental measurements against three baselines (pure byte-wise Shamir secret sharing, AES-256-GCM full replication, and AONT-RS) demonstrate that SSMS reduces storage amplification from n to n/k (an 83.3\% storage reduction at (6, 10), requiring 1.67x versus 10.00x), achieves 103.3 MB/s split throughput on a 25 MB file (3.0x faster than pure Shamir sharing, and up to 9.9x faster at (6, 10)), and rejects corrupted shards prior to erasure decoding while tolerating up to n - k node erasures.
+Threshold backups distributed across multiple storage nodes must prevent single-node plaintext exposure while surviving node failures. Applying Shamir's secret sharing directly to entire files imposes an n-fold storage blowup and heavy finite-field arithmetic, whereas replicating an authenticated ciphertext preserves speed at the same n-fold storage cost. This paper implements and empirically benchmarks a local in-memory Secret Sharing Made Short (SSMS) dispersal pipeline combining AES-256-GCM authenticated encryption, systematic Cauchy Reed-Solomon erasure coding over GF(2\textsuperscript{8}), Shamir's (k, n) secret sharing over the 256-bit data encryption key, and authenticated per-shard SHA-256 commitments with k-subset AEAD fallback. Across 30 timed trials on 1 to 25 MiB synthetic buffers against three unified-codebase baselines (pure Shamir sharing, AES-256-GCM full replication, and single-pass AONT-RS), SSMS reduces storage amplification from n to n/k for multi-megabyte payloads (an 83.3\% reduction at (6, 10): 1.67x versus 10.00x) and splits 3.09x to 9.93x faster than pure Shamir sharing. Component profiling isolates a 15.5 ms split overhead over single-pass AONT-RS on 10 MiB payloads (92.5 ms versus 77.0 ms), attributable to per-shard SHA-256 commitments that enable immediate pre-decoding rejection of bit-rot, header tampering, truncation, and forged-majority corruptions.
 \end{abstract}
 
 \begin{IEEEkeywords}
-AES-GCM, erasure coding, fault-tolerant backup, Reed-Solomon, Secret Sharing Made Short, Shamir secret sharing.
+AES-GCM, Cauchy Reed-Solomon, erasure coding, Secret Sharing Made Short, Shamir secret sharing, threshold dispersal.
 \end{IEEEkeywords}
 
 \section{Introduction}
-Personal archives, institutional records, and cryptographic configuration backups face two opposing threats when stored externally. Relying on a single storage provider creates a single point of failure: provider outages, ransomware, or account lockouts cause permanent data loss. Distributing unencrypted replicas across multiple independent providers solves availability, yet exposes plaintext data if any single provider is compromised. Conversely, encrypting a file with a symmetric key stored on one device reintroduces a single point of key loss.
+Sensitive personal archives, institutional records, and cryptographic configuration files face conflicting reliability and confidentiality risks when stored externally. Single-provider storage introduces a single point of failure under outages, ransomware, or account lockouts. Replicating plaintext across independent providers improves availability while exposing data if any single node is breached; conversely, encrypting under one symmetric key stored locally reintroduces a single point of key loss.
 
-Shamir's $(k, n)$ threshold secret sharing~\cite{shamir1979share} addresses both availability and confidentiality: any $k$ of $n$ shares reconstruct the secret, while any $k - 1$ shares leak zero information. Applying Shamir secret sharing directly to an entire file of length $L$, however, produces $n$ shares of length $L$ each, imposing an $n\times$ storage amplification factor and requiring $O(k \cdot n \cdot L)$ finite-field operations during splitting. Replicating an authenticated ciphertext across $n$ nodes improves encryption speed, yet still consumes $n\times$ storage.
+Shamir's $(k, n)$ threshold secret sharing~\cite{shamir1979share} ensures that any $k$ of $n$ shares reconstruct a secret while any $k - 1$ shares reveal zero information. Applied byte-wise to an entire file of length $L$, however, Shamir sharing produces $n$ shares of length $L$ each ($n\times$ storage amplification) and executes $O(k \cdot n \cdot L)$ finite-field operations during splitting. Replicating an authenticated ciphertext across $n$ nodes accelerates encryption, yet retains $n\times$ storage overhead.
 
-To eliminate this $n\times$ bottleneck without weakening threshold security, we implement and evaluate a hybrid architecture grounded in Krawczyk's Secret Sharing Made Short (SSMS)~\cite{krawczyk1993secret} and multi-cloud dispersal designs such as DepSky~\cite{bessani2013depsky}. Specifically, our system:
+To address this trade-off in a self-contained implementation, we build and evaluate a hybrid dispersal kernel grounded in Krawczyk's Secret Sharing Made Short (SSMS)~\cite{krawczyk1993secret}. Specifically, our pipeline:
 \begin{enumerate}
-    \item Encrypts and authenticates the input file once using AES-256-GCM~\cite{dworkin2007gcm} under a fresh 256-bit data encryption key (DEK), binding threshold metadata via additional authenticated data (AAD).
-    \item Disperses the resulting authenticated ciphertext into $n$ fragments of size $\approx L/k$ using systematic Cauchy Reed-Solomon (RS) erasure coding over $\text{GF}(2^8)$~\cite{reed1960polynomial,plank2006optimizing}.
-    \item Splits only the 32-byte DEK across the $n$ shards using Shamir's $(k, n)$ secret sharing over $\text{GF}(2^8)$~\cite{shamir1979share}, and embeds per-shard SHA-256 digests~\cite{nist2015shs} to detect corrupted shards prior to matrix inversion.
+    \item Encrypts and authenticates the input buffer once using AES-256-GCM~\cite{dworkin2007gcm} under a fresh 256-bit data encryption key (DEK), binding threshold parameters and plaintext length via additional authenticated data (AAD).
+    \item Disperses the authenticated ciphertext into $n$ fragments of size $\approx L/k$ using systematic Cauchy Reed-Solomon (RS) coding over $\text{GF}(2^8)$~\cite{reed1960polynomial,blomer1995xor,plank2006optimizing}.
+    \item Splits only the 32-byte DEK via Shamir's $(k, n)$ scheme~\cite{shamir1979share} and binds per-shard metadata, key share, and fragment bytes under SHA-256 commitments~\cite{nist2015shs} paired with authenticated $k$-subset fallback.
 \end{enumerate}
 
-We benchmark this implementation against three baselines on identical hardware: pure byte-wise Shamir secret sharing (SSS-Only), AES-256-GCM with full $n$-fold replication (AES-Repl), and Resch and Plank's All-or-Nothing Transform with Reed-Solomon (AONT-RS)~\cite{resch2011aont}. Our experiments measure storage amplification, split and worst-case recovery throughput across file sizes ($1\text{--}25\text{ MB}$), scaling across threshold configurations from $(2, 3)$ to $(6, 10)$, and resilience against missing and tampered shards.
+Rather than claiming a new cryptographic primitive or a full networked cloud client, this paper answers three empirical questions under a unified local Python/C-extension codebase: (1) what storage-versus-throughput crossover separates SSMS from pure Shamir sharing, full encrypted replication, and single-pass AONT-RS~\cite{resch2011aont} across $1\text{--}25\text{ MiB}$ and $512\text{ B}$ payloads; (2) how much latency each cryptographic stage (AES-NI AEAD, $\text{GF}(2^8)$ RS coding, Shamir key sharing, and SHA-256 hashing) contributes to end-to-end split and worst-case recovery; and (3) how authenticated headers plus $k$-subset AEAD fallback behave under erasures, truncation, header corruption, and forged-majority tampering when $n - k \ge k$.
 
 \section{Background and Threat Model}
 
-\subsection{Related Work}
-Threshold data dispersal originated with Rabin's Information Dispersal Algorithm (IDA)~\cite{rabin1989efficient}, which splits a file of size $L$ into $n$ pieces of size $L/k$ so any $k$ suffice for reconstruction. Because IDA alone provides no confidentiality when $k - 1$ fragments are observed, Krawczyk~\cite{krawczyk1993secret} introduced Secret Sharing Made Short (SSMS): encrypting the file with a symmetric key, dispersing the ciphertext via IDA, splitting only the short encryption key with Shamir's scheme~\cite{shamir1979share}, and appending cryptographic hash fingerprints to detect tampered fragments.
+\subsection{Related Work and Architectural Delta}
+Rabin's Information Dispersal Algorithm (IDA)~\cite{rabin1989efficient} splits a file of size $L$ into $n$ fragments of size $L/k$ so any $k$ suffice for reconstruction, without protecting confidentiality below $k$ fragments. Krawczyk~\cite{krawczyk1993secret} introduced SSMS by combining symmetric encryption, IDA dispersal, Shamir sharing of the short encryption key, and cryptographic hash fingerprints for computational secret sharing. Cachin and Tessaro~\cite{cachin2005avid} formalized asynchronous verifiable information dispersal to tolerate Byzantine nodes without trusting replicated metadata.
 
-Resch and Plank~\cite{resch2011aont} proposed AONT-RS, replacing Shamir key sharing with Rivest's All-or-Nothing Transform (AONT)~\cite{rivest1997all} prior to Reed-Solomon dispersal. In AONT-RS, the random encryption key is masked with a hash of the ciphertext and appended to the payload before dispersal; consequently, an adversary needs all $k$ RS shards to recover the package and unmask the key. Bessani et al.~\cite{bessani2013depsky} adapted Krawczyk's SSMS pattern to multi-cloud object storage in DepSky-CA, combining AES encryption, erasure coding, and secret sharing across independent cloud providers. Li et al.~\cite{li2015cdstore} extended convergent dispersal with two-stage deduplication in CDStore. Rather than building a networked cloud client or deduplication layer, this work isolates and benchmarks the core cryptographic dispersal trade-offs across SSMS, AONT-RS, full replication, and pure secret sharing under a unified $\text{GF}(2^8)$ and AES-256-GCM codebase.
+Resch and Plank~\cite{resch2011aont} proposed AONT-RS, applying Rivest's All-or-Nothing Transform (AONT)~\cite{rivest1997all}—masking a random encryption key with a hash of the ciphertext—prior to RS dispersal. Karame et al.~\cite{karame2019securing} later introduced Bastion to protect dispersed cloud data even under key exposure. In multi-cloud systems, Bessani et al.~\cite{bessani2013depsky} adapted Krawczyk's SSMS pattern in DepSky-CA over cloud object APIs, while Li et al.~\cite{li2015cdstore} combined convergent dispersal with two-stage deduplication in CDStore.
 
-\subsection{Threat Model and Security Goals}
-We consider a distributed backup scenario with $n$ independent storage locations (e.g., distinct cloud drives, NAS hosts, or removable media) and threshold $k \le n$. An adversary may passively compromise up to $k - 1$ storage locations (reading all stored shards) and actively corrupt or delete up to $n - k$ shards (bit-rot, partial truncation, or malicious tampering). Under this model, the backup system must satisfy four goals:
+Relative to Krawczyk's abstract SSMS~\cite{krawczyk1993secret} and DepSky-CA~\cite{bessani2013depsky}, this work isolates a local cryptographic dispersal kernel with three concrete design choices: (i) explicit AES-256-GCM AAD binding of $(k, n, |M|)$, (ii) disjoint Cauchy $\text{GF}(2^8)$ systematic matrices rather than Vandermonde coding, and (iii) per-shard SHA-256 authentication covering header fields alongside bounded $k$-subset AEAD fallback when $n - k \ge k$ malicious shards forge consistent metadata.
+
+\subsection{Threat Model and Goals}
+We model $n$ external storage locations with threshold $1 \le k \le n \le 255$. An adversary may passively read up to $k - 1$ shards and actively delete, truncate, or alter up to $n - k$ shards (including header fields and recomputed local hashes). Under this model, the dispersal kernel targets four properties:
 \begin{enumerate}
-    \item \emph{Threshold Confidentiality:} Any collection of at most $k - 1$ shards reveals no computationally feasible information about the plaintext file.
-    \item \emph{Erasure Fault Tolerance:} Any $k$ intact shards out of $n$ suffice to recover the exact original file, tolerating up to $n - k$ simultaneous node losses.
-    \item \emph{Integrity and Tamper Detection:} Corrupted or altered shards are rejected before or during decryption, preventing silent data corruption.
-    \item \emph{Storage Efficiency:} Aggregate stored bytes across all $n$ nodes scale as $(n/k) \cdot L + O(n)$ rather than $n \cdot L$.
+    \item \emph{Computational Threshold Secrecy:} Observing at most $k - 1$ shards reveals negligible information about $M$ under AES-256-GCM and SHA-256 assumptions.
+    \item \emph{Erasure Fault Tolerance:} Any $k$ intact shards recover exact $M$, tolerating up to $n - k$ missing or corrupted shards.
+    \item \emph{Active Tamper Rejection:} Corrupted headers, truncated fragments, or forged majority groups when $n - k \ge k$ are rejected prior to or during AEAD verification.
+    \item \emph{Sub-Replicated Storage Scaling:} Aggregate storage scales as $(n/k)\cdot L + O(n^2)$ due to replicated $32n$-byte digest tables, remaining close to $(n/k)\cdot L$ whenever $L \gg 32n^2$.
 \end{enumerate}
 
 \section{System Design}
 
-\subsection{Finite Field and Cauchy Reed-Solomon Coding}
-Both erasure coding and secret sharing operate over the Galois field $\text{GF}(2^8)$ defined by the primitive polynomial $p(x) = x^8 + x^4 + x^3 + x^2 + 1$ ($\texttt{0x11D}$). Multiplication uses precomputed logarithm, anti-logarithm, and $256 \times 256$ lookup tables to support vectorized byte-slice operations without branch-dependent multiplication loops.
-
-Following Plank~\cite{plank1997tutorial} and Plank and Xu~\cite{plank2006optimizing}, we construct a systematic $n \times k$ generator matrix $G$ over $\text{GF}(2^8)$ by stacking the $k \times k$ identity matrix $I_k$ atop an $(n - k) \times k$ Cauchy matrix $C$:
+\subsection{Finite Field and Systematic Cauchy Reed-Solomon}
+Both erasure coding and secret sharing operate over $\text{GF}(2^8)$ with primitive polynomial $p(x) = x^8 + x^4 + x^3 + x^2 + 1$ ($\texttt{0x11D}$) and precomputed logarithm, anti-logarithm, and $256 \times 256$ multiplication lookup tables (`64 KiB`). Following Bl\"omer et al.~\cite{blomer1995xor} and Plank and Xu~\cite{plank2006optimizing} (and using byte-wise table lookups rather than [6]'s XOR-bitmatrix schedule or Plank's Vandermonde formulation~\cite{plank1997tutorial}), we construct an $n \times k$ systematic generator matrix:
 \begin{equation}
 G = \begin{bmatrix} I_k \\ C \end{bmatrix}, \quad C_{i,j} = \frac{1}{X_i \oplus Y_j},
 \end{equation}
-where $Y_j = j$ for $j \in \{0, \dots, k-1\}$ and $X_i = k + i$ for $i \in \{0, \dots, n - k - 1\}$. Because $\{X_i\}$ and $\{Y_j\}$ are pairwise disjoint, $X_i \oplus Y_j \neq 0$ for all $(i, j)$, guaranteeing that every $k \times k$ submatrix of $G$ is invertible over $\text{GF}(2^8)$~\cite{plank2006optimizing}.
-
-During encoding, an input byte string is zero-padded to a multiple of $k$ bytes and reshaped into $k$ data fragments $D_0, \dots, D_{k-1}$. Because the top block is $I_k$, the first $k$ fragments remain unmodified, while parity fragments $P_i = \bigoplus_{j=0}^{k-1} C_{i,j} \cdot D_j$ require only $k$ field multiplications and XOR accumulations per parity shard. During decoding from any $k$ surviving shard indices $S$, we form the $k \times k$ submatrix $G_S$, compute $G_S^{-1}$ via Gauss-Jordan elimination over $\text{GF}(2^8)$, multiply $G_S^{-1}$ by the $k$ surviving fragments, and truncate to the authenticated ciphertext length.
+where $Y_j = j$ ($0 \le j < k$) and $X_i = k + i$ ($0 \le i < n - k$). Disjointness guarantees $X_i \oplus Y_j \neq 0$ and invertibility of every $k \times k$ submatrix of $G$~\cite{plank2006optimizing}. Encoding zero-pads the input to a multiple of $k$ bytes and reshapes it into $D_0, \dots, D_{k-1}$; parity shards are computed as $P_i = \bigoplus\nolimits_{j=0}^{k-1} C_{i,j} \cdot D_j$. Decoding from any $k$ indices $S$ inverts $G_S$ over $\text{GF}(2^8)$ via Gauss-Jordan elimination and truncates to $|C_{\text{tag}}|$.
 
 \subsection{Authenticated Dispersal Pipeline (SSMS)}
-Given plaintext file $M$ and parameters $(k, n)$ with $1 \le k \le n \le 255$, \texttt{ssms\_split} executes four steps:
+For plaintext $M$ and $(k, n)$, \texttt{ssms\_split} executes four steps (using 1-based shard index $i \in \{1, \dots, n\}$ mapping to RS fragment $i - 1$):
 \begin{enumerate}
-    \item \emph{AEAD Encryption:} Sample a 256-bit DEK $K \leftarrow \{0,1\}^{256}$ and 96-bit nonce $N \leftarrow \{0,1\}^{96}$ via the operating system CSPRNG. Compute $C_{\text{tag}} = \text{AES-256-GCM}_{K}(N, M, \text{AAD})$, where $\text{AAD} = (1, k, n, |M|)$ binds the threshold configuration and exact plaintext length to the 128-bit GMAC tag~\cite{dworkin2007gcm,mcgrew2004security}.
-    \item \emph{Erasure Dispersal:} Encode $C_{\text{tag}}$ via systematic Cauchy $\text{RS}(n, k)$ into $n$ fragments $F_1, \dots, F_n$, each of length $\lceil |C_{\text{tag}}| / k \rceil$.
-    \item \emph{Key Sharing:} Split $K$ byte-wise using Shamir's $(k, n)$ secret sharing~\cite{shamir1979share} over $\text{GF}(2^8)$ at evaluation points $x_i = i \in \{1, \dots, n\}$, yielding shares $s_1, \dots, s_n$ of 32 bytes each.
-    \item \emph{Per-Shard Integrity Commitment:} Compute $h_i = \text{SHA-256}(s_i \parallel F_i)$ for $i \in \{1, \dots, n\}$ and assemble shard $i$ as:
+    \item \emph{AEAD Encryption:} Sample 256-bit DEK $K$ and 96-bit nonce $N$ from the OS CSPRNG. Compute $C_{\text{tag}} = \text{AES-256-GCM}_{K}(N, M, \text{AAD})$, where $\text{AAD} = (1, k, n, |M|)$ encodes a version byte, threshold parameters, and plaintext length~\cite{dworkin2007gcm,mcgrew2004security}.
+    \item \emph{Erasure Dispersal:} Encode $C_{\text{tag}}$ via systematic Cauchy $\text{RS}(n, k)$ into $F_1, \dots, F_n$ of length $\lceil |C_{\text{tag}}|/k \rceil$.
+    \item \emph{Key Sharing:} Split $K$ byte-wise using Shamir $(k, n)$ sharing~\cite{shamir1979share} over $\text{GF}(2^8)$ at points $x_i = i$, yielding 32-byte shares $s_1, \dots, s_n$.
+    \item \emph{Header-Bound Integrity Commitment:} Pack 36-byte fixed metadata $\text{hdr}_i = (\texttt{"SSMS1"}, k, n, i, |M|, |C_{\text{tag}}|, N)$, compute $h_i = \text{SHA-256}(\text{hdr}_i \parallel s_i \parallel F_i)$, and output:
     \begin{equation}
     \text{Shard}_i = \text{hdr}_i \parallel s_i \parallel H_{1..n} \parallel F_i,
     \end{equation}
-    where $\text{hdr}_i = (k, n, i, |M|, |C_{\text{tag}}|, N)$ occupies 64 bytes and $H_{1..n} = h_1 \parallel \dots \parallel h_n$ occupies $32n$ bytes.
+    where $H_{1..n} = h_1 \parallel \dots \parallel h_n$ occupies $32n$ bytes, giving $68 + 32n$ bytes of per-shard metadata ($164\text{--}388\text{ B}$ for $n = 3\text{--}10$).
 \end{enumerate}
 
-During recovery (\texttt{ssms\_recover}), each candidate shard $i$ is validated by checking $\text{SHA-256}(s_i \parallel F_i) \stackrel{?}{=} h_i$ before any matrix inversion occurs. Consistent metadata headers are grouped by majority match to resist single-shard header corruption. Once $k$ valid shards are collected, Lagrange interpolation at $x = 0$ over $\text{GF}(2^8)$ reconstructs $K$, RS decoding recovers $C_{\text{tag}}$, and AES-256-GCM decryption verifies both the ciphertext and $\text{AAD}$ before returning $M$.
+During \texttt{ssms\_recover}, each shard is first checked for exact expected fragment length and $\text{SHA-256}(\text{hdr}_i \parallel s_i \parallel F_i) \stackrel{?}{=} h_i$, discarding truncated shards or bit-rot in $O(1)$ without matrix inversion. Valid shards are grouped by shared $(k, n, |M|, |C_{\text{tag}}|, N, H_{1..n})$ and ordered largest-first. Within each group of size $\ge k$, \texttt{ssms\_recover} tests $k$-subsets via Shamir interpolation, RS decoding, and AES-256-GCM decryption until $\text{AAD}$ and the GMAC tag verify. Thus, even if $n - k \ge k$ malicious shards forge a larger bogus group with consistent $H_{1..n}$ (or corrupt headers at $k = 2$ causing a tie), AES-GCM rejects the forged group and fallback recovers from the honest group.
 
 \subsection{Baseline Schemes}
-For fair comparison, all three baselines reuse the same $\text{GF}(2^8)$ lookup table and \texttt{cryptography} AES-256-GCM implementation:
+All baselines share the identical $\text{GF}(2^8)$ table and \texttt{cryptography} AES-256-GCM backend:
 \begin{itemize}
-    \item \emph{SSS-Only:} Applies byte-wise Shamir $(k, n)$ secret sharing directly to $M$, producing $n$ shares of $|M|$ bytes plus a 14-byte header.
-    \item \emph{AES-Repl:} Encrypts $M$ with AES-256-GCM, Shamir-splits the 256-bit DEK, and replicates the full ciphertext and its SHA-256 digest across all $n$ shards.
-    \item \emph{AONT-RS:} Implements Resch and Plank's scheme~\cite{resch2011aont} by encrypting $M$ under a fresh 256-bit key $K$ (with fixed nonce, safe because $K$ is single-use), computing $K_{\text{mask}} = K \oplus \text{SHA-256}(C_{\text{tag}})$, forming package $P = C_{\text{tag}} \parallel K_{\text{mask}}$, and dispersing $P$ via Cauchy $\text{RS}(n, k)$ with per-fragment SHA-256 digests.
+    \item \emph{SSS-Only:} Byte-wise Shamir $(k, n)$ sharing of $M$ with a 14-byte header (information-theoretic confidentiality).
+    \item \emph{AES-Repl:} AES-256-GCM + Shamir $(k, n)$ DEK + $n$-fold ciphertext replication. Recovery verifies SHA-256 on only one intact ciphertext replica before decoding $k$ key shares.
+    \item \emph{AONT-RS:} Single-pass Resch and Plank~\cite{resch2011aont} construction encrypting $M$ under fresh key $K$ with fixed nonce, masking $K_{\text{mask}} = K \oplus \text{SHA-256}(C_{\text{tag}})$, and Cauchy-dispersing $C_{\text{tag}} \parallel K_{\text{mask}}$ without redundant per-fragment hashes.
 \end{itemize}
 
 \section{Experimental Evaluation}
 
-\subsection{Experimental Setup and Correctness Verification}
-Experiments ran on a Linux host (kernel 7.2.15, x86\_64) equipped with an Intel Core i5-10500T CPU at 2.30~GHz (AES-NI enabled, 12 logical CPUs) using Python 3.14.10, \texttt{cryptography} 51.0.1, and NumPy 2.5.5. All benchmarks used cryptographically random payloads (\texttt{os.urandom}), one warmup iteration, and five timed trials per data point via \texttt{time.perf\_counter}. Recovery measurements always exercised the \emph{worst-case erasure pattern}: dropping all first $n - k$ systematic data shards so the decoder must invert parity shards. Unit tests (\texttt{pytest}, 11/11 passing) verified exact SHA-256 payload recovery across every $\binom{n}{k}$ subset for $(1,3)$, $(2,3)$, $(3,5)$, and $(4,7)$, rejection when fewer than $k$ shards remain, and AES-GCM/SHA-256 tamper detection.
+\subsection{Experimental Setup and Unit Verification}
+Benchmarks ran single-threaded on Linux (kernel 7.2.15, x86\_64, Intel Core i5-10500T @ 2.30~GHz with AES-NI, no SHA-NI) using Python 3.14.10, \texttt{cryptography} 51.0.1, and NumPy 2.5.5. Here $1\text{ MiB} = 2^{20}$ bytes. Random payloads (\texttt{os.urandom}) were allocated outside \texttt{time.perf\_counter}, whereas per-split DEK/nonce CSPRNG calls were timed inside. Every data point reflects 3 warmup iterations followed by 30 timed trials (mean $\pm$ SD) from one unified sweep so identical configurations match across Tables~I and~III. Recovery benchmarks drop all first $n - k$ systematic shards (worst-case parity inversion) unless noted as 0-erasure systematic reads. All 12 \texttt{pytest} unit tests pass, covering $\binom{n}{k}$ subsets for $(1,3)$, $(2,3)$, $(3,5)$, $(4,7)$, payload/header tampering, truncation, $(1,3)$ forged majorities, and $(2,4)$ ties.
 
-\subsection{Storage Amplification}
-Table~\ref{tab:threshold} and Fig.~\ref{fig:storage} report total shard storage relative to input file size for a $10\text{ MB}$ file across four threshold configurations. Both AES-Repl and SSS-Only scale linearly with $n$, consuming $3.00\times$ at $(2,3)$ up to $10.00\times$ ($100.0\text{ MB}$ for a $10\text{ MB}$ file) at $(6,10)$. By contrast, SSMS and AONT-RS remain bounded by $n/k$ plus negligible constant header and hash metadata ($160\text{--}384$ bytes per shard): $1.500\times$ at $(2,3)$, $1.667\times$ at $(3,5)$, $1.750\times$ at $(4,7)$, and $1.667\times$ at $(6,10)$. At $(6,10)$, SSMS reduces total storage by $83.3\%$ ($6.0\times$ reduction) relative to both replication and pure secret sharing while tolerating up to four simultaneous node failures.
+\subsection{Storage Amplification Across File Sizes}
+Fig.~\ref{fig:storage} and Table~\ref{tab:threshold} show storage amplification on a $10\text{ MiB}$ file. \texttt{AES-Repl} and \texttt{SSS-Only} scale as $n\times$ ($3.00\times$ to $10.00\times$), whereas \texttt{SSMS} and \texttt{AONT-RS} track $n/k$ ($1.500\times$ at $(2,3)$, $1.667\times$ at $(3,5)$, $1.750\times$ at $(4,7)$, and $1.667\times$ at $(6,10)$), saving $83.3\%$ storage at $(6,10)$. On a small $512\text{ B}$ configuration file, however, SSMS's replicated $68 + 32n$ metadata yields $2.51\times$ at $(2,3)$, $3.95\times$ at $(3,5)$, and $9.30\times$ at $(6,10)$ (vs.\ $1.78\times$--$2.29\times$ for single-pass \texttt{AONT-RS} and $3.67\times$--$12.25\times$ for \texttt{AES-Repl}), confirming that $H_{1..n}$ replication is negligible only when $L \gg 32n^2$.
 
 \begin{figure}[t]
 \centerline{\includegraphics[width=\columnwidth]{figures/fig_storage_amplification.pdf}}
-\caption{Storage amplification factor across $(k, n)$ threshold configurations for a $10\text{ MB}$ input file. SSMS and AONT-RS follow $n/k$, avoiding the $n\times$ blowup of AES-Repl and SSS-Only.}
+\caption{Storage amplification factor across $(k, n)$ configurations on a $10\text{ MiB}$ payload (30 trials). SSMS and AONT-RS scale as $n/k$, avoiding $n\times$ replication.}
 \label{fig:storage}
 \end{figure}
 
-\subsection{Throughput Scaling with File Size}
-Table~\ref{tab:size} and Fig.~\ref{fig:throughput} evaluate file sizes from $1\text{ MB}$ to $25\text{ MB}$ at $(k, n) = (3, 5)$. SSMS sustains $103.3\text{--}110.9\text{ MB/s}$ during splitting and $110.2\text{--}123.8\text{ MB/s}$ during worst-case recovery. On a $25\text{ MB}$ file, SSMS splits in $241.9\text{ ms}$, which is $3.0\times$ faster than SSS-Only ($731.9\text{ ms}$, $34.2\text{ MB/s}$). AES-Repl achieves faster split throughput ($266.8\text{--}282.4\text{ MB/s}$) because hardware-accelerated AES-GCM and memory copying avoid $\text{GF}(2^8)$ parity encoding; however, AES-Repl pays $5.00\times$ storage, and its worst-case recovery throughput ($128.5\text{--}134.6\text{ MB/s}$) converges close to SSMS because hashing replicated ciphertext scales with $k$.
+\subsection{Throughput Scaling and Stage Profiling}
+Table~\ref{tab:size} and Fig.~\ref{fig:throughput} present 30-trial scaling across $1\text{--}25\text{ MiB}$ at $(3,5)$, while Table~\ref{tab:stages} isolates per-stage latencies and host primitive ceilings on $10\text{ MiB}$. With AES-NI, raw AES-256-GCM runs at $2867.8\text{ MiB/s}$ ($3.49\text{ ms}$), whereas software SHA-256 runs at $457.6\text{ MiB/s}$ ($21.85\text{ ms}$ per $10\text{ MiB}$) and Cauchy $\text{RS}(5,3)$ lookup-table encoding runs at $216.7\text{ MiB/s}$ ($46.15\text{ ms}$). Shamir sharing of the 32-byte DEK takes $0.064\text{ ms}$ ($< 0.1\%$ of split time).
 
-SSMS also outperforms AONT-RS by roughly $21\%$ in both splitting ($107.9$ vs.\ $87.4\text{ MB/s}$ at $10\text{ MB}$) and recovery ($116.2$ vs.\ $93.7\text{ MB/s}$). In our implementation, AONT-RS hashes the full ciphertext once to mask the key and then hashes each RS fragment again, whereas SSMS hashes only the fragments once alongside a 32-byte Shamir key share.
+Consequently, \texttt{SSMS} splits $25\text{ MiB}$ in $238.12\text{ ms}$ ($105.0\text{ MiB/s}$), which is $3.09\times$ faster than \texttt{SSS-Only} ($735.08\text{ ms}$). Single-pass \texttt{AONT-RS} splits $10\text{ MiB}$ $15.48\text{ ms}$ faster than \texttt{SSMS} ($76.98$ vs.\ $92.46\text{ ms}$) because \texttt{AONT-RS} hashes $10\text{ MiB}$ once ($21.85\text{ ms}$), whereas \texttt{SSMS} hashes $16.7\text{ MiB}$ across all five shards ($36.31\text{ ms}$) to enable pre-decoding tamper rejection. During worst-case recovery, \texttt{SSMS} hashes only the $k=3$ retrieved shards ($10\text{ MiB}$), matching \texttt{AONT-RS} identically ($85.62\text{ ms}$ at $10\text{ MiB}$). Under 0-erasure systematic reads, \texttt{SSMS} skips matrix inversion and recovers $10\text{ MiB}$ in $54.68 \pm 0.46\text{ ms}$ ($182.9\text{ MiB/s}$) vs.\ $83.33 \pm 0.51\text{ ms}$ under parity inversion. Once \texttt{AES-Repl} verifies only one intact replica, its recovery stays at $28.41\text{--}35.14\text{ ms}$ across $k = 2\text{--}6$ at the cost of $n\times$ storage.
 
 \begin{table}[t]
-\caption{Split and Worst-Case Recovery Performance Across File Sizes at $(k, n) = (3, 5)$ (Mean of 5 Trials)}
+\caption{Split and Worst-Case Recovery Latency Across File Sizes at $(k, n) = (3, 5)$ (Mean $\pm$ SD, 30 Trials)}
 \label{tab:size}
 \centering
 \scriptsize
+\setlength{\tabcolsep}{2.8pt}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
-Scheme & Size & Amp. & Split & Rec. & Split / Rec. \\
- & (MB) & ($\times$) & (ms) & (ms) & (MB/s) \\
+Scheme & Size & Amp. & Split & Recovery & Split / Rec. \\
+ & (MiB) & ($\times$) & (ms) & (ms) & (MiB/s) \\
 \midrule
-SSMS (Proposed) & 1  & 1.668 & 9.2   & 8.3   & 109.3 / 121.0 \\
-AONT-RS         & 1  & 1.668 & 11.0  & 10.3  & 91.1 / 97.2 \\
-AES-Repl        & 1  & 5.001 & 3.6   & 7.8   & 280.9 / 128.5 \\
-SSS-Only        & 1  & 5.000 & 26.9  & 6.9   & 37.2 / 144.2 \\
+SSMS (This work) & 1  & 1.668 & $8.64 \pm 0.16$   & $8.17 \pm 0.25$   & 115.7 / 122.4 \\
+AONT-RS          & 1  & 1.667 & $7.20 \pm 0.23$   & $8.05 \pm 0.23$   & 139.0 / 124.3 \\
+AES-Repl         & 1  & 5.001 & $3.25 \pm 0.31$   & $2.85 \pm 0.12$   & 307.6 / 350.4 \\
+SSS-Only         & 1  & 5.000 & $26.20 \pm 0.50$  & $6.88 \pm 0.12$   & 38.2 / 145.4 \\
 \midrule
-SSMS (Proposed) & 5  & 1.667 & 45.1  & 40.4  & 110.9 / 123.8 \\
-AONT-RS         & 5  & 1.667 & 56.5  & 52.9  & 88.5 / 94.4 \\
-AES-Repl        & 5  & 5.000 & 17.7  & 37.2  & 282.4 / 134.3 \\
-SSS-Only        & 5  & 5.000 & 143.7 & 36.4  & 34.8 / 137.4 \\
+SSMS (This work) & 5  & 1.667 & $44.69 \pm 1.15$  & $40.97 \pm 1.91$  & 111.9 / 122.1 \\
+AONT-RS          & 5  & 1.667 & $39.28 \pm 2.51$  & $42.20 \pm 1.32$  & 127.3 / 118.5 \\
+AES-Repl         & 5  & 5.000 & $17.46 \pm 1.55$  & $15.55 \pm 0.73$  & 286.4 / 321.5 \\
+SSS-Only         & 5  & 5.000 & $145.55 \pm 4.40$ & $36.75 \pm 1.13$  & 34.4 / 136.0 \\
 \midrule
-SSMS (Proposed) & 10 & 1.667 & 92.7  & 86.1  & 107.9 / 116.2 \\
-AONT-RS         & 10 & 1.667 & 114.4 & 106.8 & 87.4 / 93.7 \\
-AES-Repl        & 10 & 5.000 & 37.1  & 74.8  & 269.2 / 133.6 \\
-SSS-Only        & 10 & 5.000 & 295.7 & 75.5  & 33.8 / 132.4 \\
+SSMS (This work) & 10 & 1.667 & $92.46 \pm 2.82$  & $85.62 \pm 2.60$  & 108.2 / 116.8 \\
+AONT-RS          & 10 & 1.667 & $76.98 \pm 2.08$  & $85.62 \pm 5.73$  & 129.9 / 116.8 \\
+AES-Repl         & 10 & 5.000 & $36.02 \pm 3.19$  & $30.48 \pm 1.37$  & 277.7 / 328.1 \\
+SSS-Only         & 10 & 5.000 & $289.24 \pm 4.55$ & $75.07 \pm 1.00$  & 34.6 / 133.2 \\
 \midrule
-SSMS (Proposed) & 25 & 1.667 & 241.9 & 226.9 & 103.3 / 110.2 \\
-AONT-RS         & 25 & 1.667 & 293.7 & 276.8 & 85.1 / 90.3 \\
-AES-Repl        & 25 & 5.000 & 93.7  & 185.7 & 266.8 / 134.6 \\
-SSS-Only        & 25 & 5.000 & 731.9 & 190.6 & 34.2 / 131.1 \\
+SSMS (This work) & 25 & 1.667 & $238.12 \pm 3.49$ & $223.97 \pm 5.89$ & 105.0 / 111.6 \\
+AONT-RS          & 25 & 1.667 & $198.50 \pm 4.57$ & $221.42 \pm 5.08$ & 125.9 / 112.9 \\
+AES-Repl         & 25 & 5.000 & $91.72 \pm 7.08$  & $76.05 \pm 3.23$  & 272.6 / 328.7 \\
+SSS-Only         & 25 & 5.000 & $735.08 \pm 12.86$ & $189.38 \pm 3.32$ & 34.0 / 132.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Component Latencies and Primitive Ceilings ($10\text{ MiB}$, $(3,5)$, 30 Trials)}
+\label{tab:stages}
+\centering
+\scriptsize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Operation / Primitive Ceiling & Time (ms) & Equiv. (MiB/s) \\
+\midrule
+AES-256-GCM Encrypt ($10\text{ MiB}$)         & $3.49 \pm 0.09$  & 2867.8 \\
+AES-256-GCM Decrypt ($10\text{ MiB}$)         & $3.29 \pm 0.05$  & 3037.8 \\
+Bytearray Copy ($10\text{ MiB}$)              & $3.05 \pm 0.19$  & 3278.3 \\
+SHA-256 Full Buffer ($10\text{ MiB}$)         & $21.85 \pm 0.28$ & 457.6  \\
+SHA-256 5 Fragments ($16.7\text{ MiB}$ total) & $36.31 \pm 0.25$ & 275.4  \\
+Cauchy RS(5,3) Encode ($10\text{ MiB}$)       & $46.15 \pm 0.52$ & 216.7  \\
+Cauchy RS(5,3) Worst Decode ($10\text{ MiB}$) & $56.45 \pm 0.49$ & 177.1  \\
+Shamir(3,5) Split / Recover ($32\text{ B}$ DEK)& $0.064 / 0.029$  & ---    \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \begin{figure*}[t]
-\centerline{\includegraphics[width=\textwidth]{figures/fig_throughput.pdf}}
-\caption{Split and worst-case recovery throughput across input file sizes at $(k, n) = (3, 5)$. SSMS maintains over $103\text{ MB/s}$ split throughput while reducing storage by $66.7\%$ relative to AES-Repl and SSS-Only.}
+\centerline{\includegraphics[width=0.90\textwidth]{figures/fig_throughput.pdf}}
+\caption{Split and worst-case recovery throughput across $1\text{--}25\text{ MiB}$ at $(3, 5)$ (mean $\pm 1$ SD, 30 trials). SSMS achieves $3.09\times$ higher split throughput than SSS-Only while trailing single-pass AONT-RS slightly due to per-shard SHA-256 tamper commitments.}
 \label{fig:throughput}
 \end{figure*}
 
-\subsection{Latency Scaling with Threshold Parameters}
-Table~\ref{tab:threshold} and Fig.~\ref{fig:threshold} illustrate how latency scales as $(k, n)$ grows on a $10\text{ MB}$ file. SSS-Only split latency rises sharply from $101.5\text{ ms}$ at $(2,3)$ to $1314.2\text{ ms}$ at $(6,10)$ because Horner polynomial evaluation performs $(k - 1) \cdot n$ table lookups per byte ($50$ passes over $10\text{ MB}$ at $(6,10)$). In contrast, SSMS performs $(n - k) \cdot k$ lookups over fragments of size $L/k$, simplifying to $(n - k) \cdot L$ total byte-passes ($4$ passes over $10\text{ MB}$ at $(6,10)$). Consequently, SSMS splits in $132.2\text{ ms}$ at $(6,10)$---$9.9\times$ faster than SSS-Only---and recovers in $126.0\text{ ms}$, outperforming both AES-Repl ($144.2\text{ ms}$) and SSS-Only ($148.5\text{ ms}$).
+\subsection{Threshold Scaling and Fault/Tamper Rejection}
+Table~\ref{tab:threshold} and Fig.~\ref{fig:threshold} confirm unified threshold scaling on $10\text{ MiB}$ payloads. At $(6,10)$, \texttt{SSMS} splits in $132.41\text{ ms}$ ($9.93\times$ faster than \texttt{SSS-Only}'s $1314.93\text{ ms}$) and recovers in $125.52\text{ ms}$ (faster than \texttt{SSS-Only}'s $148.82\text{ ms}$). Table~\ref{tab:fault} verifies all 12 erasure and active-tampering tests across 30 trials on $1\text{ MiB}$ payloads: single-bit payload flips, header flips, and partial truncations are rejected in $1.52\text{--}2.28\text{ ms}$ before matrix inversion when $k$ intact shards do not remain, and bypassed cleanly in $6.64\text{--}7.44\text{ ms}$ when 3 honest shards survive. Under $(1,3)$ forged-majority and $(2,4)$ forged-tie attacks with recomputed self-hashes, authenticated $k$-subset fallback recovers the true plaintext in $5.00\text{ ms}$ and $7.25\text{ ms}$.
 
 \begin{table}[t]
-\caption{Threshold Scaling Results for a $10\text{ MB}$ File (Mean $\pm$ SD, 5 Trials)}
+\caption{Threshold Scaling on a $10\text{ MiB}$ File (Mean $\pm$ SD, 30 Trials)}
 \label{tab:threshold}
 \centering
 \scriptsize
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}llrrr@{}}
 \toprule
-$(k, n)$ & Scheme & Amp. ($\times$) & Split (ms) & Rec. (ms) \\
+$(k, n)$ & Scheme & Amp. ($\times$) & Split (ms) & Recovery (ms) \\
 \midrule
-$(2, 3)$ & SSMS (Proposed) & 1.500 & $64.2 \pm 0.3$   & $65.7 \pm 1.0$ \\
-         & AONT-RS         & 1.500 & $87.0 \pm 2.1$   & $87.9 \pm 0.8$ \\
-         & AES-Repl        & 3.000 & $30.6 \pm 1.4$   & $50.3 \pm 0.3$ \\
-         & SSS-Only        & 3.000 & $101.5 \pm 1.9$  & $51.2 \pm 0.2$ \\
+$(2, 3)$ & SSMS (This work) & 1.500 & $65.43 \pm 1.60$   & $66.76 \pm 1.95$ \\
+         & AONT-RS          & 1.500 & $54.43 \pm 1.06$   & $67.16 \pm 1.28$ \\
+         & AES-Repl         & 3.000 & $29.58 \pm 1.03$   & $28.41 \pm 0.38$ \\
+         & SSS-Only         & 3.000 & $100.33 \pm 1.28$  & $51.53 \pm 0.79$ \\
 \midrule
-$(3, 5)$ & SSMS (Proposed) & 1.667 & $90.6 \pm 0.4$   & $83.8 \pm 1.1$ \\
-         & AONT-RS         & 1.667 & $113.2 \pm 2.0$  & $106.2 \pm 0.4$ \\
-         & AES-Repl        & 5.000 & $34.5 \pm 2.1$   & $74.7 \pm 0.5$ \\
-         & SSS-Only        & 5.000 & $291.9 \pm 3.3$  & $75.9 \pm 0.3$ \\
+$(3, 5)$ & SSMS (This work) & 1.667 & $92.46 \pm 2.82$   & $85.62 \pm 2.60$ \\
+         & AONT-RS          & 1.667 & $76.98 \pm 2.08$   & $85.62 \pm 5.73$ \\
+         & AES-Repl         & 5.000 & $36.02 \pm 3.19$   & $30.48 \pm 1.37$ \\
+         & SSS-Only         & 5.000 & $289.24 \pm 4.55$  & $75.07 \pm 1.00$ \\
 \midrule
-$(4, 7)$ & SSMS (Proposed) & 1.750 & $113.0 \pm 1.1$  & $101.5 \pm 1.1$ \\
-         & AONT-RS         & 1.750 & $135.0 \pm 0.6$  & $124.2 \pm 0.5$ \\
-         & AES-Repl        & 7.000 & $35.7 \pm 1.7$   & $96.5 \pm 0.3$ \\
-         & SSS-Only        & 7.000 & $584.3 \pm 4.7$  & $99.9 \pm 0.5$ \\
+$(4, 7)$ & SSMS (This work) & 1.750 & $112.23 \pm 0.67$  & $101.14 \pm 0.62$ \\
+         & AONT-RS          & 1.750 & $96.18 \pm 0.63$   & $102.40 \pm 0.64$ \\
+         & AES-Repl         & 7.000 & $32.74 \pm 1.53$   & $31.46 \pm 0.28$ \\
+         & SSS-Only         & 7.000 & $579.24 \pm 4.30$  & $100.59 \pm 0.73$ \\
 \midrule
-$(6, 10)$ & SSMS (Proposed) & 1.667 & $132.2 \pm 0.4$  & $126.0 \pm 1.0$ \\
-          & AONT-RS         & 1.667 & $155.6 \pm 0.8$  & $149.2 \pm 0.7$ \\
-          & AES-Repl        & 10.000 & $39.3 \pm 7.3$   & $144.2 \pm 0.8$ \\
-          & SSS-Only        & 10.000 & $1314.2 \pm 8.6$ & $148.5 \pm 0.8$ \\
+$(6, 10)$ & SSMS (This work) & 1.667 & $132.41 \pm 0.75$  & $125.52 \pm 0.92$ \\
+          & AONT-RS          & 1.667 & $118.87 \pm 0.77$  & $127.30 \pm 0.73$ \\
+          & AES-Repl         & 10.000 & $38.29 \pm 4.06$   & $35.14 \pm 1.20$ \\
+          & SSS-Only         & 10.000 & $1314.93 \pm 12.26$ & $148.82 \pm 1.15$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \begin{figure*}[t]
-\centerline{\includegraphics[width=\textwidth]{figures/fig_threshold_latency.pdf}}
-\caption{Split and worst-case recovery latency on a $10\text{ MB}$ file across $(k, n)$ parameters (mean $\pm 1$ SD over 5 trials).}
+\centerline{\includegraphics[width=0.90\textwidth]{figures/fig_threshold_latency.pdf}}
+\caption{Split and worst-case recovery latency on a $10\text{ MiB}$ file across $(k, n)$ parameters (mean $\pm 1$ SD, 30 trials). Panel (b) uses an independent y-axis to show recovery separation.}
 \label{fig:threshold}
 \end{figure*}
 
-\subsection{Fault Tolerance and Tamper Rejection}
-Table~\ref{tab:fault} summarizes our fault-injection and tampering experiment on a $1\text{ MB}$ file under $(3, 5)$. SSMS recovers the exact payload in $6.77\text{--}8.22\text{ ms}$ when $0$, $1$, or $2$ shards are lost, and fails cleanly with a \texttt{ValueError} in $\le 1.56\text{ ms}$ once $3$ or more shards are missing. When 1 of 4 available shards has a single bit flipped, per-shard SHA-256 verification discards the corrupted shard before RS decoding and recovers the file cleanly from the remaining 3 shards in $7.59\text{ ms}$; when only 3 shards remain and 1 is tampered, recovery halts cleanly in $2.29\text{ ms}$.
-
 \begin{table}[t]
-\caption{Fault-Injection and Tamper-Rejection Results ($1\text{ MB}$ File, $(3, 5)$)}
+\caption{Fault-Injection and Tampering Results ($1\text{ MiB}$, 30 Trials)}
 \label{tab:fault}
 \centering
 \scriptsize
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}lcccc@{}}
 \toprule
 Scenario & Avail. & Corrupt & Recovered & Latency (ms) \\
 \midrule
-0 erasures & 5 & 0 & Yes & 6.77 \\
-1 erasure  & 4 & 0 & Yes & 7.57 \\
-2 erasures & 3 & 0 & Yes & 8.22 \\
-3 erasures ($< k$) & 2 & 0 & No (\texttt{ValueError}) & 1.56 \\
-4 erasures ($< k$) & 1 & 0 & No (\texttt{ValueError}) & 0.75 \\
+0 erasures ($(3,5)$)         & 5 & 0 & Yes & $6.71 \pm 0.10$ \\
+1 erasure ($(3,5)$)          & 4 & 0 & Yes & $7.39 \pm 0.08$ \\
+2 erasures ($(3,5)$)         & 3 & 0 & Yes & $8.06 \pm 0.07$ \\
+3 erasures ($< k$)           & 2 & 0 & No (\texttt{ValueError}) & $1.52 \pm 0.03$ \\
 \midrule
-1 tampered of 4 avail. & 4 & 1 & Yes (fallback) & 7.59 \\
-1 tampered of 3 avail. & 3 & 1 & No (\texttt{ValueError}) & 2.29 \\
+Payload flip (1 of 4)        & 4 & 1 & Yes (fallback) & $7.38 \pm 0.08$ \\
+Payload flip (1 of 3)        & 3 & 1 & No (\texttt{ValueError}) & $2.28 \pm 0.01$ \\
+Header flip (1 of 4)         & 4 & 1 & Yes (fallback) & $7.44 \pm 0.12$ \\
+Header flip (1 of 3)         & 3 & 1 & No (\texttt{ValueError}) & $2.28 \pm 0.02$ \\
+Truncated shard (1 of 4)     & 4 & 1 & Yes (fallback) & $6.64 \pm 0.06$ \\
+Truncated shard (1 of 3)     & 3 & 1 & No (\texttt{ValueError}) & $1.53 \pm 0.01$ \\
+Forged majority ($(1,3)$)    & 3 & 2 & Yes (AEAD check) & $5.00 \pm 0.07$ \\
+Forged tie ($(2,4)$)         & 4 & 2 & Yes (AEAD check) & $7.25 \pm 0.10$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\section{Security Analysis and Limitations}
+\section{Security Analysis and Operational Scope}
 
-\subsection{Security Analysis}
-Because $C_{\text{tag}}$ is produced by AES-256-GCM under a fresh 256-bit key $K$ and 96-bit nonce $N$, semantic security reduces to AES-256-GCM indistinguishability~\cite{dworkin2007gcm,mcgrew2004security} together with the information-theoretic secrecy of Shamir's $(k, n)$ scheme~\cite{shamir1979share} on $K$. An adversary observing at most $k - 1$ shards gains zero information about $K$ (since $k - 1$ evaluations over $\text{GF}(2^8)$ leave every byte of $K$ uniformly distributed), and thus learns only $|C_{\text{tag}}|$ from the RS fragments. Notice that because our Cauchy RS matrix is systematic, the first $k$ fragments contain raw ciphertext blocks, which remains safe solely because the payload is already authenticated ciphertext.
-
-Active integrity operates at two layers. First, the per-shard commitment $h_i = \text{SHA-256}(s_i \parallel F_i)$ stored across all $n$ shard headers allows immediate $O(1)$ rejection of accidental bit-rot or single-node corruption without running matrix inversion. Second, even if an adversary alters $k$ coordinated shards or swaps a key share with matching hash, AES-256-GCM authentication with $\text{AAD} = (1, k, n, |M|)$ rejects any invalid key, truncated ciphertext, or parameter mismatch during decryption.
-
-\subsection{Limitations}
-Three limitations frame the scope of this study:
+\subsection{Computational Security Argument}
+Because every shard embeds $H_{1..n}$ alongside $(k, n, i, |M|, |C_{\text{tag}}|, N)$, SSMS provides \emph{computational} rather than information-theoretic confidentiality. We combine three standard assumptions via a hybrid argument:
 \begin{enumerate}
-    \item \emph{Computational vs.\ Information-Theoretic Security:} Unlike pure Shamir secret sharing, SSMS relies on computational assumptions (256-bit AES-GCM and SHA-256); an adversary able to break AES-256 offline could decrypt systematic ciphertext shards without collecting $k$ key shares.
-    \item \emph{Local Memory Benchmark Scope:} Our measurements capture local CPU, memory, and finite-field throughput; real multi-cloud deployments also incur network RTT and TLS transfer overhead, where reducing uploaded bytes from $n\times$ to $n/k\times$ yields even greater end-to-end latency and egress savings.
-    \item \emph{Static Share Epochs:} Shares remain static until manually rotated. Long-lived backups exposed to gradual share leakage over time would benefit from periodic proactive share refreshing~\cite{krawczyk1993secret}.
+    \item \emph{Shamir Min-Entropy:} Observing at most $k - 1$ shares $s_j$ leaves the remaining $n - k + 1$ shares and DEK $K$ with 256 bits of min-entropy over $\text{GF}(2^8)$~\cite{shamir1979share}.
+    \item \emph{Commitment Hiding:} Modeling SHA-256~\cite{nist2015shs} as a random oracle (or preimage-hiding hash on high-entropy inputs), the digests $h_m = \text{SHA-256}(\text{hdr}_m \parallel s_m \parallel F_m)$ for unobserved indices $m$ reveal negligible information about $K$ or $s_m$ because guessing $s_m$ succeeds with probability $\le 2^{-256}$ per query.
+    \item \emph{AEAD Confidentiality and Integrity:} Under an unknown 256-bit $K$ and unique nonce $N$, $C_{\text{tag}}$ is indistinguishable from random under AES-256-GCM IND-CPA~\cite{dworkin2007gcm,mcgrew2004security}, and any forged $k$-subset fails GMAC and $\text{AAD} = (1, k, n, |M|)$ verification (for $k \ge 2$, $< k$ compromised shards cannot mint a valid $(K, C_{\text{tag}})$ backup).
+\end{enumerate}
+
+\subsection{Limitations and Operational Lifecycle}
+Four practical boundaries scope this evaluation:
+\begin{enumerate}
+    \item \emph{Local Memory Kernel vs.\ Streaming Multi-Cloud I/O:} Benchmarks measure single-host RAM buffers rather than segmented chunking, WAN RTT, or provider throttling; in networked deployments, reducing upload volume from $n\times$ to $n/k\times$ yields larger end-to-end savings than local CPU timings suggest.
+    \item \emph{Small-File Metadata Overhead:} Replicating $68 + 32n$ bytes per shard inflates $\le 1\text{ KiB}$ files ($9.30\times$ at $(6,10)$); dispersing $H_{1..n}$ via IDA~\cite{krawczyk1993secret} or Merkle commitments~\cite{cachin2005avid} restores $O(n)$ metadata scaling when $n$ is large.
+    \item \emph{Operational Cost and Correlated Outages:} Maintaining $n$ accounts introduces credential-bootstrapping and billing-floor overheads; choosing $(2,3)$ or $(3,5)$ across infrastructure-independent providers avoids correlated lockouts from shared identity stores.
+    \item \emph{Static Share Epochs:} Long-lived archives exposed to gradual leakage require proactive share refreshing of $s_i$ (Herzberg et al.~\cite{herzberg1995proactive}) when $(k, n)$ is fixed, or full DEK re-encryption on provider turnover.
 \end{enumerate}
 
 \section{Conclusion}
-We implemented and evaluated a storage-efficient fault-tolerant file backup architecture combining AES-256-GCM, systematic Cauchy Reed-Solomon erasure coding over $\text{GF}(2^8)$, Shamir's $(k, n)$ secret sharing over the 256-bit DEK, and per-shard SHA-256 integrity verification. Compared against pure Shamir secret sharing and full replication, SSMS reduces storage amplification from $n\times$ to $n/k\times$ (up to $83.3\%$ savings at $(6, 10)$), splits $25\text{ MB}$ files $3.0\times$ faster than pure Shamir sharing ($9.9\times$ faster at $(6, 10)$), and surpasses AONT-RS throughput by $21\%$ while enforcing both per-shard integrity checks and end-to-end AEAD authentication.
+We implemented and profiled a local SSMS cryptographic dispersal kernel combining AES-256-GCM, systematic Cauchy Reed-Solomon coding over $\text{GF}(2^8)$, Shamir $(k, n)$ sharing over a 256-bit DEK, and header-authenticated SHA-256 commitments with $k$-subset AEAD fallback. Across 30-trial benchmarks, SSMS achieves $n/k$ storage scaling on multi-megabyte files (up to $83.3\%$ savings at $(6,10)$), splits $3.09\text{--}9.93\times$ faster than pure Shamir sharing, matches single-pass AONT-RS recovery latency, and rejects header tampering, truncation, and forged-majority corruptions.
 
 \section*{Statements and Declarations}
-\textbf{Data and Code Availability:} All source code, unit tests, benchmark scripts, raw CSV measurements, and plotting scripts are available in the project repository. \textbf{Author Contributions:} F. E. Mugiyono conceived the study, implemented the cryptographic schemes and benchmark suite, analyzed the experimental data, and wrote the manuscript. \textbf{Funding and Conflicts of Interest:} No external funding was received, and the author declares no competing interests. \textbf{AI Tool Disclosure:} An AI coding assistant was used during software implementation, benchmark plotting, and LaTeX formatting under author verification; all experimental metrics and cited references were independently verified.
+\textbf{Data and Code Availability:} Source code, 12 unit tests, 30-trial benchmark scripts, raw CSV logs, and plotting scripts are included in the project repository on branch \texttt{main} (submission archive; public archival link to be added upon publication). \textbf{Author Contributions:} F. E. Mugiyono conceived the study, implemented the dispersal kernel and benchmarks, analyzed the data, and wrote the manuscript. \textbf{Funding and Conflicts of Interest:} None declared. \textbf{AI Tool Disclosure:} An AI assistant aided implementation, plotting, and LaTeX revision under author verification; all metrics and citations were independently verified.
 
 \bibliographystyle{IEEEtran}
 \bibliography{IEEEabrv,references}
